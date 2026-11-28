@@ -1,109 +1,169 @@
+import random
 
-from collections import OrderedDict
+CACHE_SIZE = 32 * 1024      
+BLOCK_SIZE = 64             
+HIT_TIME = 1               
+MISS_PENALTY = 100          
+SEED = 470                  
+
+
+SEQ_BYTES = 256 * 1024     
+CONFLICT_BLOCKS = 12        
+CONFLICT_ROUNDS = 10_000   
 
 
 class Cache:
-    def __init__(self, cache_size, block_size, associativity, name):
+    
+    def __init__(self, cache_size, block_size, associativity, name, seed=SEED):
+
         self.cache_size = cache_size
         self.block_size = block_size
         self.associativity = associativity
         self.name = name
 
         self.num_lines = cache_size // block_size
+
         self.num_sets = self.num_lines // associativity
 
-        self.sets = [OrderedDict() for _ in range(self.num_sets)]
+        self.offset_bits = block_size.bit_length() - 1
+        self.index_bits = self.num_sets.bit_length() - 1
+        self.index_mask = self.num_sets - 1
 
+        self.tags = [[None] * associativity for _ in range(self.num_sets)]
+        self.filled = [0] * self.num_sets
+
+        self.where = [{} for _ in range(self.num_sets)]
+
+        self.rng = random.Random(seed)  
         self.hits = 0
         self.misses = 0
 
+    def split_address(self, address):
+        offset = address & (self.block_size - 1)
+        index = (address >> self.offset_bits) & self.index_mask
+        tag = address >> (self.offset_bits + self.index_bits)
+        return tag, index, offset
+
     def access(self, address):
-        block_number = address // self.block_size
+        tag, index, _ = self.split_address(address)
+        lines = self.where[index]
 
-        set_index = block_number % self.num_sets
-        tag = block_number // self.num_sets
-
-        cache_set = self.sets[set_index]
-
-        if tag in cache_set:
+        if tag in lines:                     
             self.hits += 1
-            cache_set.move_to_end(tag)
+            return True
 
+        self.misses += 1                     
+        if self.filled[index] < self.associativity:
+            way = self.filled[index]         
+            self.filled[index] += 1
         else:
-            self.misses += 1
+            way = self.rng.randrange(self.associativity)   
+            del lines[self.tags[index][way]]
 
-            if len(cache_set) >= self.associativity:
-                cache_set.popitem(last=False)
-
-            cache_set[tag] = True
+        self.tags[index][way] = tag
+        lines[tag] = way
+        return False
 
     def get_results(self):
         total = self.hits + self.misses
-
-        hit_rate = (self.hits / total) * 100 if total else 0
-        miss_rate = (self.misses / total) * 100 if total else 0
+        hit_ratio = self.hits / total if total else 0.0       
+        miss_ratio = 1 - hit_ratio                           
+        amat = HIT_TIME + miss_ratio * MISS_PENALTY           
 
         return {
             "name": self.name,
+            "sets": self.num_sets,
             "hits": self.hits,
             "misses": self.misses,
-            "hit_rate": hit_rate,
-            "miss_rate": miss_rate
+            "hit_rate": hit_ratio * 100,
+            "miss_rate": miss_ratio * 100,
+            "amat": amat,
         }
 
 
-def print_results(results):
-    print("\nCACHE PERFORMANCE COMPARISON")
-    print("-" * 75)
+def sequential_trace(num_bytes=SEQ_BYTES):
+    return range(num_bytes)
 
-    print(f"{'Cache Type':<22} {'Hits':<10} "
-          f"{'Misses':<10} {'Hit Rate':<12} {'Miss Rate':<12}")
 
-    print("-" * 75)
+def conflict_trace(num_blocks=CONFLICT_BLOCKS, rounds=CONFLICT_ROUNDS,
+                   cache_size=CACHE_SIZE):
 
-    for result in results:
-        print(
-            f"{result['name']:<22}"
-            f"{result['hits']:<10}"
-            f"{result['misses']:<10}"
-            f"{result['hit_rate']:<12.2f}"
-            f"{result['miss_rate']:<12.2f}"
-        )
+    return [block * cache_size
+            for _ in range(rounds)
+            for block in range(num_blocks)]
 
-    print("-" * 75)
+
+def build_caches():
+    caches = [Cache(CACHE_SIZE, BLOCK_SIZE, ways, name)
+              for ways, name in [(1, "Direct-Mapped (1-way)"),
+                                 (2, "2-Way Set-Assoc."),
+                                 (4, "4-Way Set-Assoc."),
+                                 (8, "8-Way Set-Assoc."),
+                                 (16, "16-Way Set-Assoc.")]]
+    caches.append(Cache(CACHE_SIZE, BLOCK_SIZE,
+                        CACHE_SIZE // BLOCK_SIZE, "Fully Associative"))
+    return caches
+
+
+def run_workload(trace):
+    caches = build_caches()         
+    for address in trace:
+        for cache in caches:
+            cache.access(address)
+    return [cache.get_results() for cache in caches]
+
+
+def print_results(title, total_accesses, results):
+    width = 99
+    print(f"\n{title}  ({total_accesses:,} accesses)")
+    print("-" * width)
+    print(f"{'Cache Type':<24}{'Sets':<8}{'Hits':<12}{'Misses':<12}"
+          f"{'Hit Rate (%)':<16}{'Miss Rate (%)':<16}{'AMAT (cycles)':<14}")
+    print("-" * width)
+    for r in results:
+        print(f"{r['name']:<24}{r['sets']:<8}{r['hits']:<12}{r['misses']:<12}"
+              f"{r['hit_rate']:<16.2f}{r['miss_rate']:<16.2f}{r['amat']:<14.2f}")
+    print("-" * width)
+
+def run_self_tests():
+    def run(ways, trace):
+        c = Cache(CACHE_SIZE, BLOCK_SIZE, ways, "test")
+        for a in trace:
+            c.access(a)
+        return c.hits, c.misses
+
+   
+    assert run(1, range(64)) == (63, 1)
+    
+    assert run(1, [0, CACHE_SIZE, 0]) == (0, 3)
+    
+    assert run(2, [0, CACHE_SIZE, 0, CACHE_SIZE]) == (2, 2)
+    
+    assert run(CACHE_SIZE // BLOCK_SIZE,
+               [0, CACHE_SIZE, 2 * CACHE_SIZE, 0]) == (1, 3)
+    
+    c = Cache(CACHE_SIZE, BLOCK_SIZE, 1, "test")
+    assert c.split_address(0x12345) == (0x12345 >> 15, (0x12345 >> 6) & 0x1FF,
+                                        0x12345 & 0x3F)
 
 
 def main():
-    CACHE_SIZE = 256
-    BLOCK_SIZE = 16
+    run_self_tests()
 
-    mem_addr = [
-        0x000, 0x100, 0x200, 0x300,
-        0x000, 0x100, 0x400, 0x500,
-        0x000, 0x100, 0x200, 0x300,
-        0x010, 0x020, 0x030, 0x040,
-        0x000, 0x100, 0x200, 0x300,
-        0x010, 0x020, 0x030, 0x040
-    ]
-
-    caches = [
-        Cache(CACHE_SIZE, BLOCK_SIZE, 1, "Direct-Mapped"),
-        Cache(CACHE_SIZE, BLOCK_SIZE, 4, "4-Way Set-Assoc."),
-        Cache(CACHE_SIZE, BLOCK_SIZE,
-              CACHE_SIZE // BLOCK_SIZE, "Fully Associative")
-    ]
-
-    for address in mem_addr:
-        for cache in caches:
-            cache.access(address)
-
-    results = [cache.get_results() for cache in caches]
-
-    print(f"Cache Size: {CACHE_SIZE} bytes")
+    print(f"Cache Size: {CACHE_SIZE // 1024} KB "
+          f"({CACHE_SIZE // BLOCK_SIZE} lines)")
     print(f"Block Size: {BLOCK_SIZE} bytes")
-    print(f"Total Memory Accesses: {len(mem_addr)}")
+    print("Replacement Policy: Random (seed "
+          f"{SEED}; direct-mapped has no choice)")
+    print(f"AMAT = t_hit + miss_rate * t_miss  "
+          f"(t_hit = {HIT_TIME}, t_miss = {MISS_PENALTY} cycles)")
 
-    print_results(results)
+    seq = sequential_trace()
+    print_results("SEQUENTIAL ACCESS WORKLOAD", len(seq), run_workload(seq))
+
+    conflict = conflict_trace()
+    print_results(f"CONFLICT-MISS WORKLOAD ({CONFLICT_BLOCKS} blocks, same set)",
+                  len(conflict), run_workload(conflict))
 
 
 if __name__ == "__main__":
